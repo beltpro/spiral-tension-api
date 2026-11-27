@@ -1,5 +1,14 @@
+import base64
+import json
 import math
 import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from html import escape as html_escape
 
 import psycopg2
 
@@ -9,6 +18,10 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 import hmac
 
 app = Flask(__name__)
+
+# Maximum request size (protects the technical-question form with photos).
+# Calculator requests are tiny JSON bodies and are not affected.
+app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024  # 12 MB
 
 # ==========================================================
 # CLIENT ACCESS CONTROL
@@ -291,6 +304,7 @@ CORS(app, resources={
     r"/oven-furnace-belt-tension": {"origins": "https://www.beltpro.com.br"},
     r"/client-access/validate": {"origins": ["https://www.beltpro.com.br", "https://beltpro.com.br"]},
     r"/client-access/check": {"origins": ["https://www.beltpro.com.br", "https://beltpro.com.br"]},
+    r"/technical-question": {"origins": ["https://www.beltpro.com.br", "https://beltpro.com.br"]},
 })
 
 
@@ -4286,6 +4300,328 @@ def oven_furnace_belt_tension():
         return jsonify({
             "error": "The server could not complete the calculation."
         }), 500
+
+
+# ==========================================================
+# TECHNICAL QUESTION FORM
+#
+# Receives the "Ask a Technical Question" form from
+# technical-question.html and emails it (with up to 2 photos)
+# through Resend.
+#
+# Render Environment variables:
+#   RESEND_API_KEY      (required) API key from resend.com
+#   TECH_QUESTION_TO    (required) inbox that receives the questions
+#   TECH_QUESTION_FROM  (optional) sender shown in the email.
+#                       Default: BELTPRO Website <onboarding@resend.dev>
+#                       After verifying your domain in Resend, use
+#                       an address on that domain.
+# ==========================================================
+
+TECH_QUESTION_MAX_PHOTOS = 2
+TECH_QUESTION_MAX_PHOTO_BYTES = 5 * 1024 * 1024
+TECH_QUESTION_MIN_LENGTH = 15
+TECH_QUESTION_MAX_LENGTH = 4000
+TECH_QUESTION_RATE_LIMIT = 5             # submissions per IP...
+TECH_QUESTION_RATE_WINDOW = 15 * 60      # ...per 15 minutes
+
+TECH_QUESTION_LANGUAGES = {
+    "pt": "🇧🇷 Português",
+    "en": "🇺🇸 Inglês",
+    "es": "🇪🇸 Espanhol",
+    "it": "🇮🇹 Italiano",
+}
+
+TECH_QUESTION_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
+TECH_QUESTION_PHONE_RE = re.compile(r"^\+[1-9]\d{6,14}$")
+TECH_QUESTION_COUNTRY_RE = re.compile(r"^[a-z]{2}$")
+
+_tech_question_hits = {}
+_tech_question_lock = threading.Lock()
+
+
+def _tech_question_error(code, status=400):
+    return jsonify({"ok": False, "error": code}), status
+
+
+def _tech_question_client_ip():
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.remote_addr or "unknown"
+
+
+def _tech_question_rate_limited(ip):
+    now = time.time()
+
+    with _tech_question_lock:
+        recent = [
+            t for t in _tech_question_hits.get(ip, [])
+            if now - t < TECH_QUESTION_RATE_WINDOW
+        ]
+
+        if len(recent) >= TECH_QUESTION_RATE_LIMIT:
+            _tech_question_hits[ip] = recent
+            return True
+
+        recent.append(now)
+        _tech_question_hits[ip] = recent
+
+        # Keep the memory table small.
+        if len(_tech_question_hits) > 2000:
+            for key in list(_tech_question_hits.keys()):
+                if not any(
+                    now - t < TECH_QUESTION_RATE_WINDOW
+                    for t in _tech_question_hits[key]
+                ):
+                    del _tech_question_hits[key]
+
+        return False
+
+
+def _tech_question_detect_image(head):
+    """Identifies the real image type from the file bytes."""
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if head[4:8] == b"ftyp" and head[8:12] in (
+        b"heic", b"heix", b"hevc", b"heim", b"heis", b"mif1", b"msf1"
+    ):
+        return "heic"
+    return None
+
+
+def _tech_question_flag(country_code):
+    if not country_code or not TECH_QUESTION_COUNTRY_RE.match(country_code):
+        return ""
+    return "".join(chr(0x1F1E6 + ord(c) - ord("a")) for c in country_code)
+
+
+def _tech_question_now_text():
+    try:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo("America/Sao_Paulo"))
+        return now.strftime("%d/%m/%Y %H:%M") + " (horário de Brasília)"
+    except Exception:
+        return datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M") + " (UTC)"
+
+
+def _send_resend_email(payload):
+    api_key = os.environ.get("RESEND_API_KEY", "")
+
+    if not api_key:
+        raise RuntimeError("RESEND_API_KEY environment variable is not configured.")
+
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "beltpro-spiral-tension-api/1.0",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=25) as response:
+            return json.loads(response.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as ex:
+        detail = ex.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError(f"Resend returned HTTP {ex.code}: {detail}")
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    # Triggered by MAX_CONTENT_LENGTH (photos too large).
+    return jsonify({"ok": False, "error": "photo_too_large"}), 413
+
+
+@app.route("/technical-question", methods=["POST"])
+def technical_question():
+    form = request.form
+
+    # Honeypot: real visitors never fill this hidden field.
+    # Pretend success so bots don't learn they were blocked.
+    if form.get("website", "").strip():
+        return jsonify({"ok": True})
+
+    recipient = os.environ.get("TECH_QUESTION_TO", "").strip()
+
+    if not recipient or not os.environ.get("RESEND_API_KEY"):
+        app.logger.error(
+            "Technical question form is not configured: "
+            "set RESEND_API_KEY and TECH_QUESTION_TO on Render."
+        )
+        return _tech_question_error("not_configured", 503)
+
+    question = form.get("question", "").strip()
+    name = form.get("name", "").strip()[:120]
+    email = form.get("email", "").strip()
+    phone = form.get("phone", "").strip()
+    phone_country = form.get("phone_country", "").strip().lower()
+    lang = form.get("lang", "en").strip().lower()
+    consent = form.get("consent", "").strip().lower()
+    page = form.get("page", "").strip()[:300]
+
+    if lang not in TECH_QUESTION_LANGUAGES:
+        lang = "en"
+
+    if not question:
+        return _tech_question_error("question_required")
+    if len(question) < TECH_QUESTION_MIN_LENGTH:
+        return _tech_question_error("question_too_short")
+    if len(question) > TECH_QUESTION_MAX_LENGTH:
+        question = question[:TECH_QUESTION_MAX_LENGTH]
+
+    if len(email) > 160 or not TECH_QUESTION_EMAIL_RE.match(email):
+        return _tech_question_error("invalid_email")
+
+    if not TECH_QUESTION_PHONE_RE.match(phone):
+        return _tech_question_error("invalid_phone")
+
+    if not TECH_QUESTION_COUNTRY_RE.match(phone_country):
+        phone_country = ""
+
+    if consent != "yes":
+        return _tech_question_error("consent_required")
+
+    if not (
+        page.startswith("https://www.beltpro.com.br/")
+        or page.startswith("https://beltpro.com.br/")
+    ):
+        page = ""
+
+    # ---------- Photos ----------
+    uploads = [f for f in request.files.getlist("photos") if f and f.filename]
+
+    if len(uploads) > TECH_QUESTION_MAX_PHOTOS:
+        return _tech_question_error("too_many_photos")
+
+    attachments = []
+
+    for index, upload in enumerate(uploads, start=1):
+        content = upload.read(TECH_QUESTION_MAX_PHOTO_BYTES + 1)
+
+        if len(content) > TECH_QUESTION_MAX_PHOTO_BYTES:
+            return _tech_question_error("photo_too_large")
+
+        extension = _tech_question_detect_image(content[:16])
+
+        if extension is None:
+            return _tech_question_error("invalid_photo_type")
+
+        attachments.append({
+            "filename": f"foto-{index}.{extension}",
+            "content": base64.b64encode(content).decode("ascii"),
+        })
+
+    # ---------- Rate limit (only counts valid submissions) ----------
+    if _tech_question_rate_limited(_tech_question_client_ip()):
+        return _tech_question_error("rate_limited", 429)
+
+    # ---------- Build the email ----------
+    whatsapp_digits = phone.lstrip("+")
+    whatsapp_link = f"https://wa.me/{whatsapp_digits}"
+    flag = _tech_question_flag(phone_country)
+    country_text = f"{flag} {phone_country.upper()}".strip() if phone_country else ""
+    language_text = TECH_QUESTION_LANGUAGES[lang]
+    received_at = _tech_question_now_text()
+
+    sender_label = name or email
+    subject = f"Dúvida técnica – {sender_label}"
+    subject = re.sub(r"[\r\n]+", " ", subject)[:150]
+
+    e = html_escape
+    question_html = e(question).replace("\n", "<br>")
+
+    rows = [
+        ("Nome / Empresa", e(name) if name else "<em>não informado</em>"),
+        ("E-mail", f'<a href="mailto:{e(email)}">{e(email)}</a>'),
+        (
+            "Telefone / WhatsApp",
+            f'{e(country_text)} {e(phone)} &nbsp;'
+            f'<a href="{e(whatsapp_link)}" '
+            f'style="display:inline-block;padding:4px 10px;border-radius:6px;'
+            f'background:#16a34a;color:#ffffff;text-decoration:none;font-weight:700;">'
+            f'Abrir no WhatsApp</a>',
+        ),
+        ("Idioma do cliente", e(language_text)),
+        ("Fotos anexadas", str(len(attachments))),
+        ("Recebido em", e(received_at)),
+    ]
+
+    if page:
+        rows.append(("Página", f'<a href="{e(page)}">{e(page)}</a>'))
+
+    rows_html = "".join(
+        f'<tr><td style="padding:8px 12px;border-bottom:1px solid #dbe4ee;'
+        f'color:#5f6b7a;font-weight:700;white-space:nowrap;vertical-align:top;">{label}</td>'
+        f'<td style="padding:8px 12px;border-bottom:1px solid #dbe4ee;color:#172033;">{value}</td></tr>'
+        for label, value in rows
+    )
+
+    html_body = f"""
+<div style="font-family:Arial,Helvetica,sans-serif;max-width:680px;margin:0 auto;color:#172033;">
+  <div style="background:#082f49;color:#ffffff;padding:18px 22px;border-radius:10px 10px 0 0;">
+    <div style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:#38bdf8;font-weight:700;">BELTPRO · Site</div>
+    <div style="font-size:20px;font-weight:700;margin-top:4px;">Nova dúvida técnica</div>
+  </div>
+  <div style="border:1px solid #dbe4ee;border-top:0;padding:20px 22px;border-radius:0 0 10px 10px;">
+    <div style="font-weight:700;color:#082f49;margin-bottom:8px;">Dúvida</div>
+    <div style="background:#f4f8fb;border-left:4px solid #f97316;padding:14px 16px;border-radius:6px;line-height:1.55;">{question_html}</div>
+    <table style="width:100%;border-collapse:collapse;margin-top:18px;font-size:14px;">{rows_html}</table>
+    <p style="margin-top:18px;font-size:13px;color:#5f6b7a;">
+      Para responder por e-mail, basta clicar em <strong>Responder</strong>: a resposta vai direto para o cliente.
+    </p>
+  </div>
+</div>
+"""
+
+    text_lines = [
+        "Nova dúvida técnica (site BELTPRO)",
+        "",
+        "DÚVIDA:",
+        question,
+        "",
+        f"Nome / Empresa: {name or 'não informado'}",
+        f"E-mail: {email}",
+        f"Telefone / WhatsApp: {country_text} {phone}".replace("  ", " "),
+        f"WhatsApp: {whatsapp_link}",
+        f"Idioma do cliente: {language_text}",
+        f"Fotos anexadas: {len(attachments)}",
+        f"Recebido em: {received_at}",
+    ]
+    if page:
+        text_lines.append(f"Página: {page}")
+
+    payload = {
+        "from": os.environ.get(
+            "TECH_QUESTION_FROM",
+            "BELTPRO Website <onboarding@resend.dev>",
+        ),
+        "to": [recipient],
+        "reply_to": email,
+        "subject": subject,
+        "html": html_body,
+        "text": "\n".join(text_lines),
+    }
+
+    if attachments:
+        payload["attachments"] = attachments
+
+    try:
+        _send_resend_email(payload)
+    except Exception:
+        app.logger.exception("Technical question email could not be sent.")
+        return _tech_question_error("email_failed", 502)
+
+    return jsonify({"ok": True})
 
 
 @app.route("/", methods=["GET"])
